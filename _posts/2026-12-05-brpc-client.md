@@ -1,7 +1,7 @@
 ---
 title: brpc 客户端
 date: 2026-12-05 13:49:15 +0800
-categories: [技术]
+categories: [brpc]
 tags: [brpc, RPC, "C++", 客户端]
 ---
 

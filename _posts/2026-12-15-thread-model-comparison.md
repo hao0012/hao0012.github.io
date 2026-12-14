@@ -1,7 +1,7 @@
 ---
 title: 线程模型对比
 date: 2026-12-15 00:33:13 +0800
-categories: [技术]
+categories: [brpc]
 tags: [线程模型, Reactor, bthread, "C++", RPC]
 ---
 
