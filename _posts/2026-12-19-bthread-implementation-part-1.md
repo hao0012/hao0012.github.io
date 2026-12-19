@@ -1,6 +1,7 @@
 ---
 title: bthread 的实现（一）
 date: 2026-12-19 15:43:47 +0800
+last_modified_at: 2026-12-20 00:56:01 +0800
 categories: [brpc]
 tags: [bthread, brpc, 调度, "C++"]
 ---
@@ -58,7 +59,7 @@ bthread 支持的核心操作：
 
 `bthread_t` 同样是 64 bit：
 
-```cpp
+```text
 高 32 位：TaskMeta 槽位版本
 低 32 位：ResourcePool 槽位
 ```
@@ -78,37 +79,40 @@ pthread worker（内核线程）
       -> 当前正在运行 bthread 的 TaskMeta
       -> 本地 bthread 队列
       -> 远程 bthread 队列
-      -> ParkingLot
 
 1 bthread = 1 TaskMeta + 1 独立 ContextualStack + 1 bthread_t
 ```
 
-### TaskControl
+## TaskControl
 
-进程全局的 bthread 调度管理器，管理 pthread worker 和 bthread 的分配调度。
+进程全局的 bthread 调度管理器，管理 pthread worker 的创建、销毁和 bthread 的调度等。
 
-#### pthread worker 类型
+### pthread worker 类型
 
 1. 普通 worker：通用的 worker，执行普通的 bthread 任务，配置中指定个数，运行时可以手动增加，不支持自动减少。
-2. 预留 worker：主要用于补偿阻塞调用导致的 worker 并发度下降问题。例如 `EventDispatcher` 执行 `epoll_wait` 后阻塞，这时就需要额外的 reserved worker 来保持并发能力。
+2. reserved worker：主要用于补偿阻塞调用导致的 worker 并发度下降问题。例如 `EventDispatcher` 执行 `epoll_wait` 后阻塞，这时就需要额外的 reserved worker 来保持并发能力。
 
-#### tag
+### tag
 
-tag 是 `TaskControl` 内部的调度分区，其中包含若干个 pthread worker。bthread 的 `attr.tag` 决定了它会进入哪一个 tag 调度；新创建一个 worker 时，会轮询分配到某个 tag 中。
+tag 是 `TaskControl` 内部的调度分区，一个 tag 中包含 n 个 pthread worker。新创建一个 worker 时，会轮询分配到某个 tag 中。
 
-每个 tag 有独立的并发 pthread worker 数配置。通过 tag 分区，可以隔离不同的任务类别，比如可以配置 tag0 专门处理普通任务，tag1 专门处理 `EventDispatcher` 的任务等等。
+bthread 的 `attr.tag` 决定了它属于哪一个 tag。
+
+每个 tag 有独立的并发配置，可以隔离不同的任务类别。例如，可以配置 tag0 专门处理普通任务，tag1 专门处理 `EventDispatcher` 的任务等等。
 
 通过 `-cpu_set` 配置，可以按 tag 配置 CPU 核的集合，比如：
 
-```cpp
+```text
 tag 0 -> CPU 0-3
 tag 1 -> CPU 4-7
 ```
 
+### 创建和销毁
+
 #### TaskControl::init
 
 1. 设置普通 pthread worker 的数量 `_normal_concurrency`。
-2. 解析 CPU 绑定列表，其中记录了每个 tag 绑定到哪个 CPU 上。
+2. 解析 CPU 绑定列表，其中记录了 tag 绑定到哪个 CPU 上。
 3. 对每个 tag：
    1. 初始化 tag 下的 `TaskGroup` 为 0。
    2. 初始化普通 worker 和预留 worker 数为 0。
@@ -129,11 +133,79 @@ tag 1 -> CPU 4-7
 2. 将 `TaskGroup` 加入到对应的 tag 中。
 3. 执行 `TaskGroup::run_main_task`，真正执行任务。
 
-#### TaskControl::choose_one_group
+#### TaskControl::stop_and_join
 
-当在普通 pthread 或者不同 tag 的 pthread worker 中创建了一个 bthread，需要把 bthread 放到它所在的 tag 下的某个 group 时，会调用这个函数。它会在指定 tag 下随机选一个 group。
+1. `stop_and_join_epoll_threads`：暂停 epoll threads。
+2. 将 tag 中的组数设置为 0，从而关闭获取任务的入口。
+3. 调用每个 tag 下的 `ParkingLot.stop`。
+4. 向每个 pthread worker 发送中断，让阻塞的 worker 能检查到当前已停止的状态。
+5. 逐个执行 `pthread_join`。
 
-### TaskGroup
+## ParkingLot
+
+`ParkingLot` 是对 futex 的使用封装。1 个 tag 中默认有 4 个 `ParkingLot`，tag 中的每个 group 都会被分配 1 个 `ParkingLot`，也就是说 1 个 `ParkingLot` 可能被 n 个 group 共享。
+
+当 pthread worker 没有可运行的 bthread 时，会通过 `ParkingLot` 进入睡眠；当其他 pthread worker 向当前 pthread worker 投递任务时，会通过 `ParkingLot` 把当前 pthread worker 唤醒。
+
+核心字段是 `_pending_signal`，它的含义是一个带停止标志的通知版本号，记录 signal 唤醒的次数：
+
+```text
+高 31 位：signal 计数，每次 signal(n) 加 2n
+最低位  ：stop 标志，stop() 把它置 1
+```
+
+### wait
+
+```cpp
+void wait(const State& expected_state) {
+  if (get_state().val != expected_state.val) {
+    return;
+  }
+
+  if (!_no_signal_when_no_waiter) {
+    futex_wait_private(&_pending_signal, expected_state.val, NULL);
+    return;
+  }
+
+  _waiter_num.fetch_add(1, butil::memory_order_relaxed);
+  butil::atomic_thread_fence(butil::memory_order_seq_cst);
+  if (_pending_signal.load(butil::memory_order_relaxed) == expected_state.val) {
+    futex_wait_private(&_pending_signal, expected_state.val, nullptr);
+  }
+  _waiter_num.fetch_sub(1, butil::memory_order_relaxed);
+}
+```
+
+1. fast path：第一步先判断 `_pending_signal` 和传入的参数是否一致。如果不一致，说明执行期间 `ParkingLot` 在其他地方调用了 `signal` 或 `stop`，可能有任务来了，所以不需要睡眠，pthread 返回去检查队列。
+2. 未开启 `_no_signal_when_no_waiter`：这是大多数情况，`futex_wait` 进入睡眠。
+3. 开启 `_no_signal_when_no_waiter`：执行 futex 的 waiter 优化做法。
+
+#### _no_signal_when_no_waiter 是什么
+
+开启后，当 `ParkingLot` 上没有正在等待的 worker 时，`signal()` 就不调用 `futex_wake` 去唤醒谁。这是 futex 的常见优化做法。
+
+### signal
+
+增加 `_pending_signal` 计数，然后通过 `futex_wake` 唤醒等待的 pthread。
+
+```cpp
+int signal(int num_task) {
+  _pending_signal.fetch_add((num_task << 1), butil::memory_order_release);
+  if (_no_signal_when_no_waiter) {
+    butil::atomic_thread_fence(butil::memory_order_seq_cst);
+    if (_waiter_num.load(butil::memory_order_relaxed) == 0) {
+      return 0;
+    }
+  }
+  return futex_wake_private(&_pending_signal, num_task);
+}
+```
+
+### 内存序
+
+关于内存序，将在 futex 文章中说明。
+
+## TaskGroup
 
 每个 `TaskGroup` 中含有：
 
@@ -142,13 +214,13 @@ tag 1 -> CPU 4-7
 3. 1 个栈 `ContextualStack`：当前 pthread worker 上的 bthread 都用这个栈来运行。
 4. 1 个 `TaskMeta`：元数据。
 
-#### TaskGroup::init
+### TaskGroup::init
 
 1. 初始化 2 个队列。
 2. 初始化 pthread worker 的主工作栈 `ContextualStack`。
 3. 初始化 pthread worker 的主 `TaskMeta`。
 
-#### TaskGroup::run_main_task
+### TaskGroup::run_main_task
 
 pthread worker 运行的主循环：
 
@@ -162,11 +234,65 @@ while (wait_task(&tid)) {
 }
 ```
 
-1. `wait_task` 从本地、远程队列中获取下一个 bthread；都没有的话去其他 group 偷；如果还是没有，则 pthread 进入 `ParkingLot` 睡眠。
-2. `sched_to` 切换到对应的 bthread 上运行。
+1. `wait_task`：从本地、远程队列中获取下一个 bthread；都没有的话去其他 group 偷；如果还是没有，则 pthread 进入 `ParkingLot` 睡眠。
+2. `sched_to`：切换到对应的 bthread 上运行。
 3. 返回后，处理直接运行在 main stack 上的 bthread 任务。正常情况下 bthread 应该在自己的栈上运行，少数任务使用 pthread 的栈。
 
-### TaskMeta
+### TaskGroup::wait_task
+
+睡眠，被唤醒后调用 `steal_task` 取任务：
+
+```cpp
+bool TaskGroup::wait_task(bthread_t* tid) {
+  do {
+    if (_last_pl_state.stopped()) {
+      return false;
+    }
+    _pl->wait(_last_pl_state);
+    if (steal_task(tid)) {
+      return true;
+    }
+  } while (true);
+}
+```
+
+### TaskGroup::steal_task
+
+先检查 `remote_rq` 中是否有任务，没有的话再去同 tag 的其他 group 中偷取任务。
+
+```cpp
+bool steal_task(bthread_t* tid) {
+  if (_remote_rq.pop(tid)) {
+    return true;
+  }
+  _last_pl_state = _pl->get_state();
+  return _control->steal_task(tid, &_steal_seed, _steal_offset);
+}
+```
+
+注意，这里没有从本地队列中取任务执行，是因为本地队列的任务处理被放在了 `sched` 中。
+
+### TaskGroup::sched / ending_sched
+
+bthread 主动让出执行时（`bthread_yield`），会调用 `sched` 从本地队列取下个 bthread 运行；bthread 执行结束时，会调用 `ending_sched`，原理一样：
+
+```cpp
+void TaskGroup::sched(TaskGroup** pg) {
+  TaskGroup* g = *pg;
+  bthread_t next_tid = 0;
+#ifndef BTHREAD_FAIR_WSQ
+  const bool popped = g->_rq.pop(&next_tid);
+#else
+  const bool popped = g->_rq.steal(&next_tid);
+#endif
+  if (!popped && !g->steal_task(&next_tid)) {
+    next_tid = g->_main_tid;
+  }
+  sched_to(pg, next_tid);
+}
+```
+
+## TaskMeta
 
 `TaskMeta` 保存 bthread 或 pthread worker 运行的各种数据，其中有：
 
@@ -179,12 +305,20 @@ while (wait_task(&tid)) {
 
 ## 提问
 
-### 多个 bthread 是独立栈还是共享栈？
+### bthread 是独立栈还是共享栈？
 
-是独立栈，每个 bthread 有自己的一个小 stack，并且 pthread worker 也有自己的独立栈。
+是独立栈，每个 bthread 有自己的小 stack，并且 pthread worker 也有自己的独立栈。
 
 stack 是从栈池中获取的，可以被复用。
 
 ### 工作队列满了怎么办？
 
 创建 bthread 的线程会等待，直到工作队列有空间。
+
+### 工作队列为空了怎么办？
+
+pthread worker 会进入睡眠，其他 pthread worker 来投递任务的时候会被唤醒。
+
+### 工作队列原理是 chase-lev deque，当前 pthread 睡眠的话，怎么投递任务？
+
+pthread worker 睡眠后，其他 pthread worker 来投递任务的时候会唤醒当前 pthread worker。唤醒后，worker 可能会执行 `epoll_wait` bthread，此时产生的读写任务会投递到自己的队列中。
