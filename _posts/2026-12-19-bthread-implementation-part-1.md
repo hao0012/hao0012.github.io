@@ -1,7 +1,7 @@
 ---
-title: bthread 的实现（一）
+title: bthread
 date: 2026-12-19 15:43:47 +0800
-last_modified_at: 2026-12-20 00:56:01 +0800
+last_modified_at: 2026-12-20 14:37:33 +0800
 categories: [brpc]
 tags: [bthread, brpc, 调度, "C++"]
 ---
@@ -302,6 +302,129 @@ void TaskGroup::sched(TaskGroup** pg) {
 4. 用户任务 `fn`、参数 `arg`。
 5. `bthread_attr_t`：记录栈类型、tag 等。
 6. `ContextualStack*`：bthread 或 pthread worker 的执行栈。
+
+## butex
+
+butex 是 bthread 层面的 futex。它提供类似 futex 的 `butex_wait` 和 `butex_wake` 来控制 bthread 的睡眠和唤醒；butex 没有真正进入内核，只是在 bthread 层面进行控制。
+
+### 数据结构
+
+```cpp
+struct ButexWaiter : public butil::LinkNode<ButexWaiter> {
+  bthread_t tid;                        // 0 表示 pthread；非 0 表示 bthread
+  butil::atomic<Butex*> container;      // 当前挂在哪个 butex 上，nullptr 表示已出队
+};
+
+struct ButexPthreadWaiter : public ButexWaiter {
+  butil::atomic<int> sig;
+};
+
+struct ButexBthreadWaiter : public ButexWaiter {
+  TaskMeta* task_meta;
+  TimerThread::TaskId sleep_id;
+  WaiterState waiter_state;
+  int expected_value;
+  Butex* initial_butex;
+  TaskControl* control;
+  const timespec* abstime;
+};
+
+typedef butil::LinkedList<ButexWaiter> ButexWaiterList;
+
+struct Butex {
+  butil::atomic<int> value;      // 给用户使用的 32 位值
+  ButexWaiterList waiters;       // 等待者链表
+  FastPthreadMutex waiter_lock;  // 保护 waiters 链表
+};
+```
+
+一个 butex 上有若干 waiter，这些 waiter 可以是 bthread 或 pthread：
+
+```text
+Butex（一条 cacheline）
+├── value = 状态字
+├── waiter_lock
+└── waiters: [ButexBthreadWaiter A] <-> [ButexPthreadWaiter P] <-> [ButexBthreadWaiter B]
+                  │                            │                           │
+             task_meta_A                  sig（futex 地址）            task_meta_B
+             sleep_id                     tid = 0                    sleep_id
+             waiter_state                                              waiter_state
+             ...
+```
+
+### API
+
+| 原语            | 作用                                                                                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `butex_create`  | 从对象池分配一个 32 位、单进程内使用的同步字，返回可当作 `atomic<T>*` 使用的指针                                                                                      |
+| `butex_destroy` | 归还对象池；不能在有并发 wait/wake 时随意销毁                                                                                                                         |
+| `butex_wait`    | 如果 `*butex == expected`，挂起当前 bthread 或 pthread；否则立即返回 `EWOULDBLOCK`；成功被唤醒返回 0，超时返回 `ETIMEDOUT`，被中断返回 `EINTR`                         |
+| `butex_wake`    | 最多唤醒等待队列头部 1 个等待者，返回实际唤醒数                                                                                                                        |
+| `butex_requeue` | 唤醒 `butex1` 上最多 1 个等待者，并把其余等待者转移到 `butex2` 的等待队列                                                                                              |
+
+还有一些其他原语，上面几个已经包含了核心功能。
+
+### 创建、销毁
+
+创建和销毁很简单，就是从对象池获取、归还 butex。
+
+### butex_wait
+
+1. fast path：检查 `Butex::value` 字段是否与参数一致。一致就进入等待，不一致就返回，因为可能期间已经发生了唤醒事件。
+2. 如果当前是 pthread，那么走 `butex_wait_from_pthread`。
+3. 如果是 bthread，在当前函数栈帧上创建 `ButexBthreadWaiter`。
+4. 在所在的 `TaskGroup` 注册一个回调 `wait_for_butex`。
+5. 然后调用 `sched` 切换到下一个 bthread；切换完成后，调度器会执行回调 `wait_for_butex`。
+6. `wait_for_butex` 中将上一个 butex 插入等待队列。
+
+#### wait_for_butex
+
+1. 在 `waiter_lock` 上上锁。
+2. 再次检查 value 是否变化。如果变化，就标记状态为 `WAITER_STATE_UNMATCHEDVALUE`，不睡眠；否则加入到 `Butex::waiters` 中。
+
+#### butex_wait_from_pthread
+
+和 bthread 等待的区别是，最后会调用 `futex_wait` 真正睡眠。
+
+### butex_wake
+
+1. fast path：检查 waiter 数量是否为 0，是的话直接返回。
+2. 从队头摘下一个 waiter，根据类型分别处理：
+   1. pthread：调用 `futex_wake`。
+   2. bthread：如果和当前 bthread 在同一组，那么直接切换到刚被唤醒的 bthread 去执行；否则把 bthread 放到目标组的远程队列中。
+
+## countdown_event
+
+`CountdownEvent` 是 butex 最简单的用例，是一个倒计时器：初始化计数，多个线程各自完成时把计数减一，等待者阻塞到计数变成 0 才继续。它适合等待 N 个操作全部完成。
+
+```cpp
+int CountdownEvent::wait() {
+  _wait_was_invoked = true;
+  for (;;) {
+    const int seen_counter =
+      ((butil::atomic<int>*)_butex)->load(butil::memory_order_acquire);
+    // 检查计数是否归 0
+    if (seen_counter <= 0) {
+      return 0;
+    }
+    // 未归 0 就继续等待
+    if (butex_wait(_butex, seen_counter, nullptr) < 0 &&
+        errno != EWOULDBLOCK && errno != EINTR) {
+      return errno;
+    }
+  }
+}
+
+void CountdownEvent::signal(int sig, bool flush) {
+  void* const saved_butex = _butex;
+  const int prev = ((butil::atomic<int>*)_butex)
+    ->fetch_sub(sig, butil::memory_order_release);
+  if (prev > sig) {
+    return;
+  }
+  butex_wake_all(saved_butex, flush);
+}
+```
 
 ## 提问
 
