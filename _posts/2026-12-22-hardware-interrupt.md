@@ -1,6 +1,7 @@
 ---
 title: 硬件中断
 date: 2026-12-22 23:18:07 +0800
+last_modified_at: 2026-12-23 22:54:02 +0800
 categories: [操作系统]
 tags: [硬件中断, Intel 8086, 8259A, 操作系统]
 media_subpath: /assets/img/posts/hardware-interrupt
@@ -30,5 +31,6 @@ media_subpath: /assets/img/posts/hardware-interrupt
 
 1. 第一个 INTA# 周期：CPU 会从 INTA 发送响应信号给 8259A，8259A 更新 IRR / ISR，选出最高优先级中断。
 2. 第二个 INTA# 周期：8259A 把选中的中断类型号 N 放到总线 DATA BUS 上，传递给 CPU，CPU 接收数据，存入内部寄存器中。
+3. 如果当前处于用户态 ring3，CPU 会发现目标地址的权限是 ring0，于是先进行硬件特权切换：由硬件将用户态上下文保存到内核栈，切换上下文，并跳转到处理程序地址处执行。
 
 8086 实模式（Real Address Mode）下，中断类型号 N 就是中断向量表的下标。中断向量表固定放在 `00000H - 003FFH` 地址中，共 256 项，每项 4 B，其中每项由高 2 B 的 CS 和低 2 B 的 IP 组成。访问 `N * 4` 地址处就能得到中断处理程序的物理地址（实模式下没有虚拟内存和地址转换）。
